@@ -1,0 +1,23 @@
+[package]
+name = "opensearch-ai-backend"
+version = "0.1.0"
+edition = "2024"
+description = "Backend service for OpenSearch AI"
+
+[dependencies]
+async-trait = "0.1"
+axum = "0.8"
+dotenvy = "0.15"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+wiremock = "0.6"

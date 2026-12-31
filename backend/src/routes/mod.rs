@@ -1,0 +1,14 @@
+pub mod health;
+pub mod search;
+
+use axum::Router;
+use axum::routing::{get, post};
+
+use crate::app::AppState;
+
+/// Registers all HTTP routes for the application.
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/health", get(health::health_check))
+        .route("/api/v1/search/web", post(search::web_search))
+}
