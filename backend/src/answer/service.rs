@@ -1,14 +1,24 @@
+use std::future::poll_fn;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures_core::Stream;
 use thiserror::Error;
+use tokio::sync::mpsc;
 
 use crate::answer::citations::{CitationError, validate_citations};
-use crate::answer::models::{AnswerResponse, SourceMetadata};
+use crate::answer::models::{
+    AnswerResponse, AnswerStreamEvent, CitationsEvent, DeltaEvent, DoneEvent, GeneratingEvent,
+    SearchingEvent, SourceMetadata, SourcesEvent, StreamErrorEvent,
+};
 use crate::answer::prompt::{build_grounded_request, prepare_sources};
 use crate::config::SearchConfig;
-use crate::llm::{LlmError, LlmProvider};
+use crate::error::AppError;
+use crate::llm::{AbortOnDropStream, LlmError, LlmProvider, LlmStreamEvent};
 use crate::search::{SearchDepth, SearchError, SearchProvider, SearchRequest};
+
+const ANSWER_STREAM_CAPACITY: usize = 32;
 
 /// Errors produced by the search-to-answer pipeline.
 #[derive(Debug, Error)]
@@ -61,11 +71,9 @@ impl AnswerService {
         }
     }
 
-    /// Executes the full search-to-answer pipeline for `raw_query`.
-    pub async fn generate_answer(&self, raw_query: &str) -> Result<AnswerResponse, AnswerError> {
-        let request_started = Instant::now();
-
-        let search_request = SearchRequest::new(
+    /// Validates an incoming answer query and builds a `SearchRequest`.
+    pub fn validate_query(&self, raw_query: &str) -> Result<SearchRequest, AnswerError> {
+        SearchRequest::new(
             raw_query,
             self.default_max_results,
             self.max_results_limit,
@@ -74,7 +82,13 @@ impl AnswerService {
         .map_err(|err| match err {
             SearchError::Validation(msg) => AnswerError::Validation(msg),
             other => AnswerError::Search(other),
-        })?;
+        })
+    }
+
+    /// Executes the full search-to-answer pipeline for `raw_query`.
+    pub async fn generate_answer(&self, raw_query: &str) -> Result<AnswerResponse, AnswerError> {
+        let request_started = Instant::now();
+        let search_request = self.validate_query(raw_query)?;
 
         let search_provider = self.search_provider.provider_name();
         let llm_provider = self.llm_provider.provider_name();
@@ -188,6 +202,270 @@ impl AnswerService {
             usage: llm_response.usage,
         })
     }
+
+    /// Executes the streaming search-to-answer pipeline for a pre-validated `SearchRequest`.
+    pub fn generate_answer_stream(
+        &self,
+        search_request: SearchRequest,
+    ) -> Pin<Box<dyn Stream<Item = AnswerStreamEvent> + Send>> {
+        let (tx, rx) = mpsc::channel(ANSWER_STREAM_CAPACITY);
+        let search_provider = Arc::clone(&self.search_provider);
+        let llm_provider = Arc::clone(&self.llm_provider);
+
+        let handle = tokio::spawn(async move {
+            let stream_started = Instant::now();
+            let search_provider_name = search_provider.provider_name();
+            let llm_provider_name = llm_provider.provider_name();
+            let configured_model = llm_provider.model_name().to_string();
+
+            if tx
+                .send(AnswerStreamEvent::Searching(SearchingEvent {
+                    query: search_request.query.clone(),
+                }))
+                .await
+                .is_err()
+            {
+                tracing::info!("stream_cancelled_before_search");
+                return;
+            }
+
+            let search_started = Instant::now();
+            let search_response = match search_provider.search(&search_request).await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let search_duration_ms = search_started.elapsed().as_millis() as u64;
+                    tracing::warn!(
+                        provider = search_provider_name,
+                        search_duration_ms,
+                        error = %err,
+                        "stream_search_failed"
+                    );
+                    let _ = tx.send(error_event(AnswerError::Search(err))).await;
+                    return;
+                }
+            };
+            let search_duration_ms = search_started.elapsed().as_millis() as u64;
+            tracing::info!(
+                provider = search_provider_name,
+                search_duration_ms,
+                result_count = search_response.results.len(),
+                "stream_search_completed"
+            );
+
+            let prepared_sources = prepare_sources(&search_response.results);
+            if prepared_sources.is_empty() {
+                tracing::warn!(
+                    provider = search_provider_name,
+                    search_duration_ms,
+                    "stream_no_search_results"
+                );
+                let _ = tx.send(error_event(AnswerError::NoSearchResults)).await;
+                return;
+            }
+
+            let initial_sources: Vec<SourceMetadata> = prepared_sources
+                .iter()
+                .map(|src| SourceMetadata {
+                    id: src.id.clone(),
+                    title: src.title.clone(),
+                    url: src.url.clone(),
+                    cited_in_answer: false,
+                })
+                .collect();
+
+            if tx
+                .send(AnswerStreamEvent::Sources(SourcesEvent {
+                    sources: initial_sources,
+                }))
+                .await
+                .is_err()
+            {
+                tracing::info!("stream_cancelled_after_sources");
+                return;
+            }
+
+            if tx
+                .send(AnswerStreamEvent::Generating(GeneratingEvent {
+                    model: configured_model.clone(),
+                }))
+                .await
+                .is_err()
+            {
+                tracing::info!("stream_cancelled_before_generation");
+                return;
+            }
+
+            let llm_request = build_grounded_request(&search_request.query, &prepared_sources);
+            let upstream_started = Instant::now();
+            let mut llm_stream = match llm_provider.generate_stream(&llm_request).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    let upstream_duration_ms = upstream_started.elapsed().as_millis() as u64;
+                    tracing::warn!(
+                        provider = llm_provider_name,
+                        model = %configured_model,
+                        upstream_duration_ms,
+                        error = %err,
+                        "stream_upstream_start_failed"
+                    );
+                    let _ = tx.send(error_event(AnswerError::Llm(err))).await;
+                    return;
+                }
+            };
+
+            let mut full_answer = String::new();
+            let mut time_to_first_delta_ms: Option<u64> = None;
+            let mut final_model = configured_model.clone();
+            let mut final_usage = None;
+            let mut completed = false;
+
+            while let Some(item) = poll_fn(|cx| llm_stream.as_mut().poll_next(cx)).await {
+                match item {
+                    Ok(LlmStreamEvent::TextDelta(delta)) => {
+                        if time_to_first_delta_ms.is_none() {
+                            let ttft = upstream_started.elapsed().as_millis() as u64;
+                            time_to_first_delta_ms = Some(ttft);
+                            tracing::info!(
+                                provider = llm_provider_name,
+                                model = %configured_model,
+                                time_to_first_delta_ms = ttft,
+                                "stream_first_delta_received"
+                            );
+                        }
+                        full_answer.push_str(&delta);
+                        if tx
+                            .send(AnswerStreamEvent::Delta(DeltaEvent { text: delta }))
+                            .await
+                            .is_err()
+                        {
+                            tracing::info!(
+                                provider = llm_provider_name,
+                                stream_duration_ms = stream_started.elapsed().as_millis() as u64,
+                                "stream_cancelled_by_client"
+                            );
+                            return;
+                        }
+                    }
+                    Ok(LlmStreamEvent::Completed { model, usage }) => {
+                        completed = true;
+                        final_model = model;
+                        final_usage = usage;
+                    }
+                    Err(err) => {
+                        let upstream_duration_ms = upstream_started.elapsed().as_millis() as u64;
+                        tracing::warn!(
+                            provider = llm_provider_name,
+                            model = %configured_model,
+                            upstream_duration_ms,
+                            error = %err,
+                            "stream_upstream_failed"
+                        );
+                        let _ = tx.send(error_event(AnswerError::Llm(err))).await;
+                        return;
+                    }
+                }
+            }
+
+            let upstream_duration_ms = upstream_started.elapsed().as_millis() as u64;
+            if !completed {
+                tracing::warn!(
+                    provider = llm_provider_name,
+                    model = %configured_model,
+                    upstream_duration_ms,
+                    "stream_upstream_unexpected_eof"
+                );
+                let _ = tx
+                    .send(error_event(AnswerError::Llm(LlmError::InvalidResponse(
+                        "LLM stream ended before completion".to_string(),
+                    ))))
+                    .await;
+                return;
+            }
+
+            let valid_ids: Vec<String> = prepared_sources.iter().map(|s| s.id.clone()).collect();
+            let cited_ids = match validate_citations(&full_answer, &valid_ids) {
+                Ok(ids) => ids,
+                Err(CitationError::UnknownIds(ids)) => {
+                    tracing::warn!(
+                        provider = llm_provider_name,
+                        model = %final_model,
+                        "stream_citation_validation_failed"
+                    );
+                    let _ = tx
+                        .send(error_event(AnswerError::InvalidCitations(ids)))
+                        .await;
+                    return;
+                }
+                Err(CitationError::MalformedGroup(group)) => {
+                    tracing::warn!(
+                        provider = llm_provider_name,
+                        model = %final_model,
+                        "stream_malformed_citation_group"
+                    );
+                    let _ = tx
+                        .send(error_event(AnswerError::MalformedCitations(group)))
+                        .await;
+                    return;
+                }
+            };
+
+            let updated_sources: Vec<SourceMetadata> = prepared_sources
+                .into_iter()
+                .map(|src| {
+                    let cited = cited_ids.contains(&src.id);
+                    SourceMetadata {
+                        id: src.id,
+                        title: src.title,
+                        url: src.url,
+                        cited_in_answer: cited,
+                    }
+                })
+                .collect();
+
+            if tx
+                .send(AnswerStreamEvent::Citations(CitationsEvent {
+                    sources: updated_sources,
+                }))
+                .await
+                .is_err()
+            {
+                tracing::info!("stream_cancelled_before_citations");
+                return;
+            }
+
+            let total_elapsed_ms = stream_started.elapsed().as_millis() as u64;
+            tracing::info!(
+                search_provider = search_provider_name,
+                llm_provider = llm_provider_name,
+                model = %final_model,
+                search_duration_ms,
+                upstream_duration_ms,
+                time_to_first_delta_ms = ?time_to_first_delta_ms,
+                stream_duration_ms = total_elapsed_ms,
+                input_tokens = ?final_usage.as_ref().and_then(|u| u.input_tokens),
+                output_tokens = ?final_usage.as_ref().and_then(|u| u.output_tokens),
+                total_tokens = ?final_usage.as_ref().and_then(|u| u.total_tokens),
+                "stream_completed"
+            );
+
+            let _ = tx
+                .send(AnswerStreamEvent::Done(DoneEvent {
+                    model: final_model,
+                    usage: final_usage,
+                    total_elapsed_ms,
+                    time_to_first_delta_ms,
+                }))
+                .await;
+        });
+
+        Box::pin(AbortOnDropStream::new(rx, Some(handle.abort_handle())))
+    }
+}
+
+fn error_event(err: AnswerError) -> AnswerStreamEvent {
+    let app_err = AppError::from(err);
+    let (_, code, message) = app_err.into_status_code_and_message();
+    AnswerStreamEvent::Error(StreamErrorEvent { code, message })
 }
 
 #[cfg(test)]
@@ -195,7 +473,7 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
-    use crate::llm::{LlmRequest, LlmResponse};
+    use crate::llm::{LlmEventStream, LlmRequest, LlmResponse, LlmStreamEvent};
     use crate::search::{SearchResponse, SearchResult};
 
     struct StubSearch(Vec<SearchResult>);
@@ -220,6 +498,18 @@ mod tests {
                 model: "gemini-2.5-flash".to_string(),
                 usage: None,
             })
+        }
+
+        async fn generate_stream(&self, _request: &LlmRequest) -> Result<LlmEventStream, LlmError> {
+            let (tx, rx) = mpsc::channel(4);
+            let _ = tx.send(Ok(LlmStreamEvent::TextDelta(self.0.clone()))).await;
+            let _ = tx
+                .send(Ok(LlmStreamEvent::Completed {
+                    model: "gemini-2.5-flash".to_string(),
+                    usage: None,
+                }))
+                .await;
+            Ok(Box::pin(AbortOnDropStream::new(rx, None)))
         }
 
         fn model_name(&self) -> &str {

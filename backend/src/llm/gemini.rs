@@ -4,10 +4,16 @@ use std::time::Duration;
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 
 use crate::config::GeminiConfig;
-use crate::llm::models::{LlmRequest, LlmResponse, TokenUsage};
+use crate::llm::models::{
+    AbortOnDropStream, LlmEventStream, LlmRequest, LlmResponse, LlmStreamEvent, TokenUsage,
+};
 use crate::llm::provider::{LlmError, LlmProvider};
+use crate::llm::sse::{GeminiSseDecoder, SseParser};
+
+const STREAM_CHANNEL_CAPACITY: usize = 32;
 
 const GEMINI_API_REVISION: &str = "2026-05-20";
 
@@ -294,6 +300,158 @@ impl LlmProvider for GeminiProvider {
         &self.model
     }
 
+    async fn generate_stream(&self, request: &LlmRequest) -> Result<LlmEventStream, LlmError> {
+        let api_key = self
+            .api_key
+            .as_deref()
+            .filter(|k| !k.trim().is_empty())
+            .ok_or(LlmError::NotConfigured)?;
+
+        let endpoint = format!("{}/v1beta/interactions", self.base_url);
+        let payload = GeminiInteractionRequest {
+            model: &self.model,
+            system_instruction: &request.system_instruction,
+            input: &request.prompt,
+            store: false,
+            stream: true,
+            generation_config: GeminiGenerationConfig {
+                temperature: request.temperature,
+                max_output_tokens: request.max_output_tokens,
+            },
+        };
+
+        let mut response = self
+            .client
+            .post(&endpoint)
+            .header("x-goog-api-key", api_key)
+            .header("Api-Revision", GEMINI_API_REVISION)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| {
+                if err.is_timeout() {
+                    tracing::warn!(
+                        provider = "gemini",
+                        model = %self.model,
+                        category = "timeout",
+                        "Gemini Interactions streaming request timed out"
+                    );
+                    LlmError::Timeout
+                } else {
+                    tracing::error!(
+                        provider = "gemini",
+                        model = %self.model,
+                        category = "transport_error",
+                        "Gemini Interactions streaming transport error"
+                    );
+                    LlmError::Transport
+                }
+            })?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let code = status.as_u16();
+            let category = match code {
+                401 | 403 => "unauthorized",
+                429 => "rate_limited",
+                _ => "upstream_http_error",
+            };
+            tracing::warn!(
+                provider = "gemini",
+                model = %self.model,
+                status = code,
+                category,
+                "Gemini Interactions streaming API returned non-success status"
+            );
+            return match code {
+                401 | 403 => Err(LlmError::Unauthorized),
+                429 => Err(LlmError::RateLimited),
+                code => Err(LlmError::UpstreamStatus { status: code }),
+            };
+        }
+
+        let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let idle_timeout = self.timeout;
+        let model_name = self.model.clone();
+
+        let handle = tokio::spawn(async move {
+            let mut parser = SseParser::default();
+            let mut decoder = GeminiSseDecoder::new(model_name.clone());
+            let mut completed = false;
+
+            loop {
+                let chunk_res = tokio::time::timeout(idle_timeout, response.chunk()).await;
+                let chunk = match chunk_res {
+                    Ok(Ok(Some(bytes))) => bytes,
+                    Ok(Ok(None)) => break,
+                    Ok(Err(_)) => {
+                        let _ = tx.send(Err(LlmError::Transport)).await;
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = tx.send(Err(LlmError::Timeout)).await;
+                        return;
+                    }
+                };
+
+                let events = match parser.push(&chunk) {
+                    Ok(ev) => ev,
+                    Err(err) => {
+                        let _ = tx.send(Err(err)).await;
+                        return;
+                    }
+                };
+
+                for raw in events {
+                    match decoder.decode_event(&raw) {
+                        Ok(Some(ev)) => {
+                            if matches!(ev, LlmStreamEvent::Completed { .. }) {
+                                completed = true;
+                            }
+                            if tx.send(Ok(ev)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let _ = tx.send(Err(err)).await;
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if let Ok(Some(raw)) = parser.finish() {
+                match decoder.decode_event(&raw) {
+                    Ok(Some(ev)) => {
+                        if matches!(ev, LlmStreamEvent::Completed { .. }) {
+                            completed = true;
+                        }
+                        let _ = tx.send(Ok(ev)).await;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = tx.send(Err(err)).await;
+                        return;
+                    }
+                }
+            }
+
+            if !completed {
+                let _ = tx
+                    .send(Err(LlmError::InvalidResponse(
+                        "upstream SSE stream closed before completion".to_string(),
+                    )))
+                    .await;
+            }
+        });
+
+        Ok(Box::pin(AbortOnDropStream::new(
+            rx,
+            Some(handle.abort_handle()),
+        )))
+    }
+
     fn provider_name(&self) -> &'static str {
         "gemini"
     }
@@ -486,5 +644,106 @@ mod tests {
 
         let err = provider.generate(&sample_request()).await.unwrap_err();
         assert!(matches!(err, LlmError::UpstreamStatus { status: 500 }));
+    }
+
+    #[tokio::test]
+    async fn streams_text_deltas_and_completion_via_wiremock() {
+        use std::future::poll_fn;
+
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            "event: step.start\n",
+            "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}\n\n",
+            "event: step.delta\n",
+            "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought\",\"text\":\"secret\"}}\n\n",
+            "event: step.start\n",
+            "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\"}}\n\n",
+            "event: step.delta\n",
+            "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"Rust \"}}\n\n",
+            "event: step.delta\n",
+            "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"rocks [S1].\"}}\n\n",
+            "event: interaction.completed\n",
+            "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"model\":\"gemini-3.5-flash-lite\",\"usage\":{\"total_input_tokens\":12,\"total_output_tokens\":4,\"total_tokens\":16}}}\n\n",
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/v1beta/interactions"))
+            .and(header("Api-Revision", "2026-05-20"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_body),
+            )
+            .mount(&server)
+            .await;
+
+        let provider = GeminiProvider::from_config(&test_config(server.uri(), Some("test-key"), 5))
+            .expect("provider should build");
+        let mut stream = provider
+            .generate_stream(&sample_request())
+            .await
+            .expect("stream should start");
+
+        let mut events = Vec::new();
+        while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            events.push(item.expect("stream item should succeed"));
+        }
+
+        assert_eq!(
+            events,
+            vec![
+                LlmStreamEvent::TextDelta("Rust ".to_string()),
+                LlmStreamEvent::TextDelta("rocks [S1].".to_string()),
+                LlmStreamEvent::Completed {
+                    model: "gemini-3.5-flash-lite".to_string(),
+                    usage: Some(TokenUsage {
+                        input_tokens: Some(12),
+                        output_tokens: Some(4),
+                        total_tokens: Some(16),
+                    }),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_unexpected_eof_when_stream_closes_without_completion() {
+        use std::future::poll_fn;
+
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            "event: step.delta\n",
+            "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"partial\"}}\n\n",
+        );
+
+        Mock::given(method("POST"))
+            .and(path("/v1beta/interactions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse_body),
+            )
+            .mount(&server)
+            .await;
+
+        let provider = GeminiProvider::from_config(&test_config(server.uri(), Some("test-key"), 5))
+            .expect("provider should build");
+        let mut stream = provider
+            .generate_stream(&sample_request())
+            .await
+            .expect("stream should start");
+
+        let first = poll_fn(|cx| stream.as_mut().poll_next(cx))
+            .await
+            .expect("first item");
+        assert_eq!(
+            first.unwrap(),
+            LlmStreamEvent::TextDelta("partial".to_string())
+        );
+
+        let second = poll_fn(|cx| stream.as_mut().poll_next(cx))
+            .await
+            .expect("eof error item");
+        assert!(matches!(second, Err(LlmError::InvalidResponse(_))));
     }
 }

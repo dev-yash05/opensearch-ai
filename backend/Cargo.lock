@@ -726,6 +726,7 @@ dependencies = [
  "async-trait",
  "axum",
  "dotenvy",
+ "futures-core",
  "http-body-util",
  "reqwest",
  "serde",

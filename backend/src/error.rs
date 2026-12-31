@@ -51,6 +51,11 @@ struct ErrorBody {
 }
 
 impl AppError {
+    /// Converts `AppError` into `(StatusCode, error_code, client_safe_message)`.
+    pub fn into_status_code_and_message(&self) -> (StatusCode, &'static str, String) {
+        self.status_and_code()
+    }
+
     fn status_and_code(&self) -> (StatusCode, &'static str, String) {
         match self {
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg.clone()),

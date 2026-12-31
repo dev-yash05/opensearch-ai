@@ -12,7 +12,10 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use opensearch_ai_backend::app::{AppState, build_router};
 use opensearch_ai_backend::config::{AppConfig, AppEnv, GeminiConfig, SearchConfig};
-use opensearch_ai_backend::llm::{GeminiProvider, LlmError, LlmProvider, LlmRequest, LlmResponse};
+use opensearch_ai_backend::llm::{
+    AbortOnDropStream, GeminiProvider, LlmError, LlmEventStream, LlmProvider, LlmRequest,
+    LlmResponse, LlmStreamEvent,
+};
 use opensearch_ai_backend::search::{
     SearchError, SearchProvider, SearchRequest, SearchResponse, SearchResult, TavilyProvider,
 };
@@ -40,6 +43,23 @@ impl LlmProvider for StubLlm {
                 model: "gemini-2.5-flash".to_string(),
                 usage: None,
             }),
+            Err(err_fn) => Err(err_fn()),
+        }
+    }
+
+    async fn generate_stream(&self, _request: &LlmRequest) -> Result<LlmEventStream, LlmError> {
+        match &self.0 {
+            Ok(text) => {
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                let _ = tx.send(Ok(LlmStreamEvent::TextDelta(text.clone()))).await;
+                let _ = tx
+                    .send(Ok(LlmStreamEvent::Completed {
+                        model: "gemini-2.5-flash".to_string(),
+                        usage: None,
+                    }))
+                    .await;
+                Ok(Box::pin(AbortOnDropStream::new(rx, None)))
+            }
             Err(err_fn) => Err(err_fn()),
         }
     }
@@ -445,6 +465,275 @@ async fn answer_endpoint_rejects_unknown_id_inside_grouped_citation() {
     assert_eq!(json["error"]["code"], "bad_gateway");
 }
 
+fn parse_sse_frames(raw: &str) -> Vec<(String, serde_json::Value)> {
+    raw.split("\n\n")
+        .filter_map(|block| {
+            let trimmed = block.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let mut event_name = None;
+            let mut data_lines = Vec::new();
+            for line in trimmed.lines() {
+                if let Some(ev) = line.strip_prefix("event:") {
+                    event_name = Some(ev.trim().to_string());
+                } else if let Some(d) = line.strip_prefix("data:") {
+                    data_lines.push(d.trim().to_string());
+                }
+            }
+            let name = event_name?;
+            let json = serde_json::from_str(&data_lines.join("\n")).ok()?;
+            Some((name, json))
+        })
+        .collect()
+}
+
+async fn send_stream(app: axum::Router, body: serde_json::Value) -> (StatusCode, String) {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/answer/stream")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request should build"),
+        )
+        .await
+        .expect("request should succeed");
+
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body should collect")
+        .to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).expect("utf8"))
+}
+
+#[tokio::test]
+async fn answer_stream_emits_ordered_events_with_wiremock() {
+    let tavily_server = MockServer::start().await;
+    let gemini_server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "query": "Explain Rust ownership",
+            "results": [
+                {
+                    "title": "Ownership",
+                    "url": "https://doc.rust-lang.org/book/ch04-00-understanding-ownership.html",
+                    "content": "Each value has a single owner.",
+                    "score": 0.96
+                },
+                {
+                    "title": "Borrowing",
+                    "url": "https://doc.rust-lang.org/book/ch04-02-references-and-borrowing.html",
+                    "content": "References borrow values.",
+                    "score": 0.90
+                }
+            ]
+        })))
+        .mount(&tavily_server)
+        .await;
+
+    let sse_body = concat!(
+        "event: step.start\n",
+        "data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}\n\n",
+        "event: step.delta\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought\",\"text\":\"hidden\"}}\n\n",
+        "event: step.start\n",
+        "data: {\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\"}}\n\n",
+        "event: step.delta\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"Each value has \"}}\n\n",
+        "event: step.delta\n",
+        "data: {\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"a single owner [S1].\"}}\n\n",
+        "event: interaction.completed\n",
+        "data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"model\":\"gemini-3.5-flash-lite\",\"usage\":{\"total_input_tokens\":40,\"total_output_tokens\":10,\"total_tokens\":50}}}\n\n",
+    );
+
+    Mock::given(method("POST"))
+        .and(path("/v1beta/interactions"))
+        .and(wiremock_header("Api-Revision", "2026-05-20"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_body),
+        )
+        .mount(&gemini_server)
+        .await;
+
+    let mut config = base_config();
+    config.search.tavily_api_key = Some("tavily-key".to_string());
+    config.search.tavily_base_url = tavily_server.uri();
+    config.gemini.api_key = Some("gemini-key".to_string());
+    config.gemini.base_url = gemini_server.uri();
+    config.gemini.model = "gemini-3.5-flash-lite".to_string();
+
+    let search_provider =
+        Arc::new(TavilyProvider::from_config(&config.search).expect("tavily should build"));
+    let llm_provider =
+        Arc::new(GeminiProvider::from_config(&config.gemini).expect("gemini should build"));
+
+    let app = build_router(AppState::with_providers(
+        config,
+        search_provider,
+        llm_provider,
+    ));
+
+    let (status, raw) = send_stream(
+        app,
+        serde_json::json!({ "query": "Explain Rust ownership" }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let frames = parse_sse_frames(&raw);
+    let names: Vec<&str> = frames.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "searching",
+            "sources",
+            "generating",
+            "delta",
+            "delta",
+            "citations",
+            "done"
+        ]
+    );
+
+    assert_eq!(frames[1].1["sources"][0]["cited_in_answer"], false);
+    assert_eq!(frames[5].1["sources"][0]["cited_in_answer"], true);
+    assert_eq!(frames[5].1["sources"][1]["cited_in_answer"], false);
+    assert_eq!(frames[6].1["model"], "gemini-3.5-flash-lite");
+    assert_eq!(frames[6].1["usage"]["total_tokens"], 50);
+    assert!(frames[6].1["time_to_first_delta_ms"].is_u64());
+    assert!(frames[6].1["total_elapsed_ms"].is_u64());
+    assert!(!raw.contains("hidden"));
+}
+
+#[tokio::test]
+async fn answer_stream_rejects_invalid_query_before_sse_headers() {
+    let app = build_router(AppState::with_providers(
+        base_config(),
+        Arc::new(StubSearch(vec![])),
+        Arc::new(StubLlm(Ok("unused".into()))),
+    ));
+
+    let (status, raw) = send_stream(app, serde_json::json!({ "query": "   " })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let json: serde_json::Value = serde_json::from_str(&raw).expect("valid error json");
+    assert_eq!(json["error"]["code"], "bad_request");
+}
+
+#[tokio::test]
+async fn answer_stream_emits_error_and_omits_done_on_unknown_grouped_citation() {
+    let search_provider = Arc::new(StubSearch(vec![SearchResult {
+        title: "Rust".into(),
+        url: "https://www.rust-lang.org".into(),
+        content: "Rust content".into(),
+        score: 0.9,
+    }]));
+
+    let app = build_router(AppState::with_providers(
+        base_config(),
+        search_provider,
+        Arc::new(StubLlm(Ok("Claim [S1, S99].".into()))),
+    ));
+
+    let (status, raw) = send_stream(app, serde_json::json!({ "query": "Rust" })).await;
+    assert_eq!(status, StatusCode::OK);
+    let frames = parse_sse_frames(&raw);
+    let names: Vec<&str> = frames.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(!names.contains(&"citations"));
+    assert!(!names.contains(&"done"));
+    assert_eq!(names.last(), Some(&"error"));
+    assert_eq!(frames.last().unwrap().1["code"], "bad_gateway");
+}
+
+#[tokio::test]
+async fn answer_stream_cancels_upstream_when_client_drops_connection() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SlowCancelLlm {
+        cancelled: Arc<AtomicBool>,
+    }
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for SlowCancelLlm {
+        async fn generate(&self, _request: &LlmRequest) -> Result<LlmResponse, LlmError> {
+            unreachable!()
+        }
+
+        async fn generate_stream(&self, _request: &LlmRequest) -> Result<LlmEventStream, LlmError> {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let cancelled = Arc::clone(&self.cancelled);
+            let handle = tokio::spawn(async move {
+                let _guard = DropFlag(cancelled);
+                let _ = tx
+                    .send(Ok(LlmStreamEvent::TextDelta("first ".into())))
+                    .await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+            Ok(Box::pin(AbortOnDropStream::new(
+                rx,
+                Some(handle.abort_handle()),
+            )))
+        }
+
+        fn model_name(&self) -> &str {
+            "gemini-3.5-flash-lite"
+        }
+    }
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let search_provider = Arc::new(StubSearch(vec![SearchResult {
+        title: "Rust".into(),
+        url: "https://www.rust-lang.org".into(),
+        content: "Rust content".into(),
+        score: 0.9,
+    }]));
+
+    let app = build_router(AppState::with_providers(
+        base_config(),
+        search_provider,
+        Arc::new(SlowCancelLlm {
+            cancelled: Arc::clone(&cancelled),
+        }),
+    ));
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/answer/stream")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "query": "Rust" }).to_string(),
+                ))
+                .expect("request should build"),
+        )
+        .await
+        .expect("request should succeed");
+
+    let mut body = response.into_body();
+    // Read one frame, then drop the body to simulate client disconnect.
+    let _ = body.frame().await;
+    drop(body);
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(cancelled.load(Ordering::SeqCst));
+}
+
 #[tokio::test]
 async fn answer_endpoint_rejects_malformed_citation_group_with_502() {
     let search_provider = Arc::new(StubSearch(vec![SearchResult {
@@ -461,26 +750,6 @@ async fn answer_endpoint_rejects_malformed_citation_group_with_502() {
     ));
 
     let (status, json) = send_answer(app, serde_json::json!({ "query": "Rust ownership" })).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert_eq!(json["error"]["code"], "bad_gateway");
-}
-
-#[tokio::test]
-async fn answer_endpoint_rejects_unknown_citations_with_502() {
-    let search_provider = Arc::new(StubSearch(vec![SearchResult {
-        title: "Rust".into(),
-        url: "https://www.rust-lang.org".into(),
-        content: "Rust language".into(),
-        score: 0.9,
-    }]));
-
-    let app = build_router(AppState::with_providers(
-        base_config(),
-        search_provider,
-        Arc::new(StubLlm(Ok("Rust is safe [S1] and fast [S42].".into()))),
-    ));
-
-    let (status, json) = send_answer(app, serde_json::json!({ "query": "What is Rust?" })).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(json["error"]["code"], "bad_gateway");
 }

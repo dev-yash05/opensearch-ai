@@ -24,6 +24,11 @@ Rust backend service for OpenSearch AI, built as a modular monolith using Axum a
 - **Prompt Security**: Separates `system_instruction` from `<retrieved_sources>` untrusted data, instructs the model to ignore embedded webpage directives, and strips any internal thought/reasoning blocks
 - **Answer Endpoint**: `POST /api/v1/answer`
 
+### Phase 5 — Real-Time AI Answer Streaming
+- **Streaming LLM Abstraction**: Extended `LlmProvider` with `generate_stream` returning a provider-independent `LlmEventStream` backed by Gemini's upstream SSE stream (`stream: true`, `Api-Revision: 2026-05-20`)
+- **Robust Upstream SSE Parsing**: Incremental byte-buffered parser handling fragmented chunks, split multi-byte UTF-8, multiple events per chunk, thought-step filtering, and unexpected EOF
+- **Streaming Endpoint**: `POST /api/v1/answer/stream` emitting `searching`, `sources`, `generating`, `delta`, `citations`, `done`, and `error` SSE events with keep-alive and client-disconnect cancellation
+
 ## Project Structure
 
 ```text
@@ -43,8 +48,9 @@ src/
 ├── llm/
 │   ├── mod.rs        # LLM module exports
 │   ├── gemini.rs     # GeminiProvider (Interactions REST API) and wiremock tests
-│   ├── models.rs     # LlmRequest, LlmResponse, TokenUsage
-│   └── provider.rs   # LlmProvider trait and LlmError
+│   ├── models.rs     # LlmRequest, LlmResponse, LlmStreamEvent, TokenUsage
+│   ├── provider.rs   # LlmProvider trait and LlmError
+│   └── sse.rs        # Incremental byte-level SSE parser and Gemini stream decoder
 ├── routes/
 │   ├── mod.rs        # Route registration
 │   ├── answer.rs     # POST /api/v1/answer handler
@@ -115,4 +121,9 @@ Invoke-RestMethod -Method Post `
   -Uri http://127.0.0.1:8080/api/v1/answer `
   -ContentType "application/json" `
   -Body '{"query":"How does ownership work in Rust?"}'
+
+# Streaming Grounded Answer (SSE)
+curl.exe -N -X POST http://127.0.0.1:8080/api/v1/answer/stream `
+  -H "Content-Type: application/json" `
+  -d '{"query":"Explain Rust ownership"}'
 ```

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use thiserror::Error;
 
-use crate::llm::models::{LlmRequest, LlmResponse};
+use crate::llm::models::{LlmEventStream, LlmRequest, LlmResponse};
 
 /// Errors produced by LLM providers.
 #[derive(Debug, Error)]
@@ -33,6 +33,9 @@ pub enum LlmError {
 pub trait LlmProvider: Send + Sync {
     /// Generates a stateless, non-streaming completion for the given request.
     async fn generate(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError>;
+
+    /// Generates a stateless, streaming completion for the given request.
+    async fn generate_stream(&self, request: &LlmRequest) -> Result<LlmEventStream, LlmError>;
 
     /// Returns the configured model identifier.
     fn model_name(&self) -> &str;

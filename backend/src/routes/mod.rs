@@ -13,4 +13,8 @@ pub fn router() -> Router<AppState> {
         .route("/health", get(health::health_check))
         .route("/api/v1/search/web", post(search::web_search))
         .route("/api/v1/answer", post(answer::generate_answer))
+        .route(
+            "/api/v1/answer/stream",
+            post(answer::generate_answer_stream),
+        )
 }
