@@ -4,6 +4,8 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::answer::AnswerError;
+use crate::llm::LlmError;
 use crate::search::SearchError;
 
 /// Unified application error type converted into structured JSON HTTP responses.
@@ -15,11 +17,20 @@ pub enum AppError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    #[error("unprocessable entity: {0}")]
+    UnprocessableEntity(String),
+
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
+
     #[error("service unavailable: {0}")]
     ServiceUnavailable(String),
 
-    #[error("bad gateway: {0}")]
-    BadGateway(String),
+    #[error("bad gateway: {detail}")]
+    BadGateway {
+        client_message: &'static str,
+        detail: String,
+    },
 
     #[error("gateway timeout: {0}")]
     GatewayTimeout(String),
@@ -44,26 +55,33 @@ impl AppError {
         match self {
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg.clone()),
             Self::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg.clone()),
+            Self::UnprocessableEntity(msg) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unprocessable_entity",
+                msg.clone(),
+            ),
+            Self::TooManyRequests(msg) => {
+                (StatusCode::TOO_MANY_REQUESTS, "rate_limited", msg.clone())
+            }
             Self::ServiceUnavailable(msg) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "service_unavailable",
                 msg.clone(),
             ),
-            Self::BadGateway(internal_msg) => {
-                tracing::error!(error = %internal_msg, "upstream search gateway error");
+            Self::BadGateway {
+                client_message,
+                detail,
+            } => {
+                tracing::error!(error = %detail, client_message, "upstream gateway error");
                 (
                     StatusCode::BAD_GATEWAY,
                     "bad_gateway",
-                    "search provider request failed".to_string(),
+                    (*client_message).to_string(),
                 )
             }
             Self::GatewayTimeout(msg) => {
-                tracing::warn!(error = %msg, "upstream search request timed out");
-                (
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "gateway_timeout",
-                    "search provider request timed out".to_string(),
-                )
+                tracing::warn!(error = %msg, "upstream request timed out");
+                (StatusCode::GATEWAY_TIMEOUT, "gateway_timeout", msg.clone())
             }
             Self::Internal(internal_msg) => {
                 tracing::error!(error = %internal_msg, "internal server error");
@@ -84,13 +102,68 @@ impl From<SearchError> for AppError {
             SearchError::NotConfigured => {
                 Self::ServiceUnavailable("web search provider is not configured".to_string())
             }
-            SearchError::Timeout => Self::GatewayTimeout(err.to_string()),
-            SearchError::UpstreamStatus { status, message } => {
-                Self::BadGateway(format!("status={status}, message={message}"))
+            SearchError::Timeout => {
+                Self::GatewayTimeout("search provider request timed out".to_string())
             }
-            SearchError::Transport(msg) | SearchError::InvalidResponse(msg) => {
-                Self::BadGateway(msg)
+            SearchError::UpstreamStatus { status, message } => Self::BadGateway {
+                client_message: "search provider request failed",
+                detail: format!("status={status}, message={message}"),
+            },
+            SearchError::Transport(msg) | SearchError::InvalidResponse(msg) => Self::BadGateway {
+                client_message: "search provider request failed",
+                detail: msg,
+            },
+        }
+    }
+}
+
+impl From<LlmError> for AppError {
+    fn from(err: LlmError) -> Self {
+        match err {
+            LlmError::NotConfigured => {
+                Self::ServiceUnavailable("LLM provider is not configured".to_string())
             }
+            LlmError::Unauthorized => {
+                tracing::error!("LLM provider authentication failed");
+                Self::ServiceUnavailable("LLM provider authentication is invalid".to_string())
+            }
+            LlmError::RateLimited => {
+                Self::TooManyRequests("LLM provider rate limit or quota exceeded".to_string())
+            }
+            LlmError::Timeout => Self::GatewayTimeout("LLM provider request timed out".to_string()),
+            LlmError::UpstreamStatus { status } => Self::BadGateway {
+                client_message: "LLM provider request failed",
+                detail: format!("LLM upstream status={status}"),
+            },
+            LlmError::Transport => Self::BadGateway {
+                client_message: "LLM provider request failed",
+                detail: "LLM transport error".to_string(),
+            },
+            LlmError::InvalidResponse(msg) => Self::BadGateway {
+                client_message: "LLM provider request failed",
+                detail: msg,
+            },
+        }
+    }
+}
+
+impl From<AnswerError> for AppError {
+    fn from(err: AnswerError) -> Self {
+        match err {
+            AnswerError::Validation(msg) => Self::BadRequest(msg),
+            AnswerError::Search(search_err) => Self::from(search_err),
+            AnswerError::NoSearchResults => {
+                Self::UnprocessableEntity("no search results found to ground an answer".to_string())
+            }
+            AnswerError::Llm(llm_err) => Self::from(llm_err),
+            AnswerError::InvalidCitations(ids) => Self::BadGateway {
+                client_message: "generated answer failed citation validation",
+                detail: format!("generated answer referenced unknown citations: {ids:?}"),
+            },
+            AnswerError::MalformedCitations(group) => Self::BadGateway {
+                client_message: "generated answer failed citation validation",
+                detail: format!("generated answer contained malformed citation group: {group}"),
+            },
         }
     }
 }
@@ -147,5 +220,27 @@ mod tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(json["error"]["code"], "internal_error");
         assert_eq!(json["error"]["message"], "an unexpected error occurred");
+    }
+
+    #[tokio::test]
+    async fn search_and_llm_timeouts_produce_distinguishable_messages() {
+        let (search_status, search_json) =
+            response_json(AppError::from(SearchError::Timeout)).await;
+        let (llm_status, llm_json) = response_json(AppError::from(LlmError::Timeout)).await;
+
+        assert_eq!(search_status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(llm_status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(
+            search_json["error"]["message"],
+            "search provider request timed out"
+        );
+        assert_eq!(
+            llm_json["error"]["message"],
+            "LLM provider request timed out"
+        );
+        assert_ne!(
+            search_json["error"]["message"],
+            llm_json["error"]["message"]
+        );
     }
 }

@@ -1,3 +1,4 @@
+pub mod answer;
 pub mod health;
 pub mod search;
 
@@ -11,4 +12,5 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health::health_check))
         .route("/api/v1/search/web", post(search::web_search))
+        .route("/api/v1/answer", post(answer::generate_answer))
 }

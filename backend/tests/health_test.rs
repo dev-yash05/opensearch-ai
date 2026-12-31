@@ -6,7 +6,7 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 use opensearch_ai_backend::app::{AppState, build_router};
-use opensearch_ai_backend::config::{AppConfig, AppEnv, SearchConfig};
+use opensearch_ai_backend::config::{AppConfig, AppEnv, GeminiConfig, SearchConfig};
 
 fn test_app() -> axum::Router {
     let config = AppConfig {
@@ -14,6 +14,7 @@ fn test_app() -> axum::Router {
         port: 8080,
         env: AppEnv::Development,
         search: SearchConfig::default(),
+        gemini: GeminiConfig::default(),
     };
     build_router(AppState::new(config))
 }

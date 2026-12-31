@@ -10,7 +10,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use opensearch_ai_backend::app::{AppState, build_router};
-use opensearch_ai_backend::config::{AppConfig, AppEnv, SearchConfig};
+use opensearch_ai_backend::config::{AppConfig, AppEnv, GeminiConfig, SearchConfig};
 use opensearch_ai_backend::search::{
     SearchError, SearchProvider, SearchRequest, SearchResponse, SearchResult, TavilyProvider,
 };
@@ -39,6 +39,7 @@ fn base_config() -> AppConfig {
         port: 8080,
         env: AppEnv::Development,
         search: SearchConfig::default(),
+        gemini: GeminiConfig::default(),
     }
 }
 
@@ -192,6 +193,10 @@ async fn search_web_maps_timeout_to_504() {
 
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
     assert_eq!(json["error"]["code"], "gateway_timeout");
+    assert_eq!(
+        json["error"]["message"],
+        "search provider request timed out"
+    );
 }
 
 #[tokio::test]

@@ -66,6 +66,37 @@ impl Default for SearchConfig {
     }
 }
 
+/// Gemini LLM provider configuration loaded from environment variables.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GeminiConfig {
+    pub api_key: Option<String>,
+    pub model: String,
+    pub base_url: String,
+    pub timeout_secs: u64,
+}
+
+impl fmt::Debug for GeminiConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeminiConfig")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
+impl Default for GeminiConfig {
+    fn default() -> Self {
+        Self {
+            api_key: None,
+            model: "gemini-2.5-flash".to_string(),
+            base_url: "https://generativelanguage.googleapis.com".to_string(),
+            timeout_secs: 30,
+        }
+    }
+}
+
 /// Application configuration loaded from environment variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
@@ -73,6 +104,7 @@ pub struct AppConfig {
     pub port: u16,
     pub env: AppEnv,
     pub search: SearchConfig,
+    pub gemini: GeminiConfig,
 }
 
 /// Errors returned when loading or validating application configuration.
@@ -176,6 +208,34 @@ impl AppConfig {
             });
         }
 
+        let gemini_api_key = lookup("GEMINI_API_KEY")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
+        let gemini_model = lookup("GEMINI_MODEL")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "gemini-2.5-flash".to_string());
+
+        let gemini_base_url = lookup("GEMINI_BASE_URL")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "https://generativelanguage.googleapis.com".to_string());
+
+        let gemini_timeout_secs: u64 = lookup("GEMINI_TIMEOUT_SECS")
+            .unwrap_or_else(|| "30".to_string())
+            .parse()
+            .map_err(|err| ConfigError::InvalidValue {
+                key: "GEMINI_TIMEOUT_SECS",
+                message: format!("invalid timeout seconds: {err}"),
+            })?;
+        if gemini_timeout_secs == 0 {
+            return Err(ConfigError::InvalidValue {
+                key: "GEMINI_TIMEOUT_SECS",
+                message: "timeout must be greater than 0".to_string(),
+            });
+        }
+
         Ok(Self {
             host,
             port,
@@ -187,6 +247,12 @@ impl AppConfig {
                 default_max_results,
                 max_results_limit,
                 default_search_depth,
+            },
+            gemini: GeminiConfig {
+                api_key: gemini_api_key,
+                model: gemini_model,
+                base_url: gemini_base_url,
+                timeout_secs: gemini_timeout_secs,
             },
         })
     }
@@ -282,6 +348,27 @@ mod tests {
             err,
             ConfigError::InvalidValue {
                 key: "TAVILY_SEARCH_DEPTH",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn redacts_gemini_api_key_in_debug_output() {
+        let cfg = AppConfig::from_lookup(lookup_from(&[("GEMINI_API_KEY", "AIza-secret-key")]))
+            .expect("config should load");
+        let debug_str = format!("{cfg:?}");
+        assert!(!debug_str.contains("AIza-secret-key"));
+        assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn rejects_invalid_gemini_timeout() {
+        let err = AppConfig::from_lookup(lookup_from(&[("GEMINI_TIMEOUT_SECS", "0")])).unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::InvalidValue {
+                key: "GEMINI_TIMEOUT_SECS",
                 ..
             }
         ));

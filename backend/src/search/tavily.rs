@@ -170,6 +170,10 @@ impl SearchProvider for TavilyProvider {
             results,
         })
     }
+
+    fn provider_name(&self) -> &'static str {
+        "tavily"
+    }
 }
 
 #[cfg(test)]

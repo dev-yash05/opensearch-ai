@@ -30,4 +30,9 @@ pub enum SearchError {
 pub trait SearchProvider: Send + Sync {
     /// Executes a web search and returns normalized results.
     async fn search(&self, request: &SearchRequest) -> Result<SearchResponse, SearchError>;
+
+    /// Returns the human-readable provider identifier for telemetry.
+    fn provider_name(&self) -> &'static str {
+        "unknown"
+    }
 }
